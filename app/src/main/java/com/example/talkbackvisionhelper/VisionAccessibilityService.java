@@ -1,11 +1,11 @@
 package com.example.talkbackvisionhelper;
 
+import android.accessibilityservice.AccessibilityButtonController;
 import android.accessibilityservice.AccessibilityService;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.os.Build;
 import android.speech.tts.TextToSpeech;
-import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -21,23 +21,27 @@ import com.google.mlkit.vision.text.TextRecognition;
 import com.google.mlkit.vision.text.TextRecognizer;
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class VisionAccessibilityService extends AccessibilityService {
 
     private TextToSpeech tts;
     private boolean isTtsReady = false;
-    private long lastSpokenTime = 0;
     private TextRecognizer textRecognizer;
     private ImageLabeler imageLabeler;
     private final Executor executor = Executors.newSingleThreadExecutor();
+    private AccessibilityButtonController accessibilityButtonController;
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
                 int result = tts.setLanguage(new Locale("gu", "IN"));
@@ -47,26 +51,93 @@ public class VisionAccessibilityService extends AccessibilityService {
                 isTtsReady = true;
             }
         });
+
         textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
         imageLabeler = ImageLabeling.getClient(ImageLabelerOptions.DEFAULT_OPTIONS);
+
+        // શોર્ટકટ બટન દબાવવા પર જ સ્કેન થાય તેવી વ્યવસ્થા
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            accessibilityButtonController = getAccessibilityButtonController();
+            accessibilityButtonController.registerAccessibilityButtonCallback(
+                    new AccessibilityButtonController.AccessibilityButtonCallback() {
+                        @Override
+                        public void onClicked(AccessibilityButtonController controller) {
+                            scanCurrentScreen();
+                        }
+                    }
+            );
+        }
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (event == null || !isTtsReady) return;
+        // ઓટોમેટિક બોલવાનું સંપૂર્ણ બંધ - TalkBack સાથે કોઈ ખલેલ નહીં પડે
+    }
 
-        if (event.getEventType() != AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED) {
-            return;
+    private void scanCurrentScreen() {
+        if (!isTtsReady) return;
+        speak("સ્ક્રીન સ્કેન થઈ રહી છે...");
+
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        List<Rect> unlabeledBounds = new ArrayList<>();
+
+        if (root != null) {
+            collectUnlabeledButtons(root, unlabeledBounds);
+            root.recycle();
         }
 
-        AccessibilityNodeInfo node = event.getSource();
+        // ઉપરથી નીચે અને ડાબેથી જમણે ક્રમમાં ગોઠવો
+        Collections.sort(unlabeledBounds, (a, b) -> {
+            if (Math.abs(a.top - b.top) > 60) {
+                return Integer.compare(a.top, b.top);
+            }
+            return Integer.compare(a.left, b.left);
+        });
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            takeScreenshot(Display.DEFAULT_DISPLAY, executor, new TakeScreenshotCallback() {
+                @Override
+                public void onSuccess(@NonNull ScreenshotResult screenshotResult) {
+                    Bitmap rawBitmap = Bitmap.wrapHardwareBuffer(
+                            screenshotResult.getHardwareBuffer(),
+                            screenshotResult.getColorSpace()
+                    );
+                    if (rawBitmap == null) {
+                        screenshotResult.getHardwareBuffer().close();
+                        speak("સ્ક્રીનશોટ લઈ શકાયો નહીં");
+                        return;
+                    }
+
+                    Bitmap softBitmap = rawBitmap.copy(Bitmap.Config.ARGB_8888, false);
+                    rawBitmap.recycle();
+                    screenshotResult.getHardwareBuffer().close();
+
+                    if (softBitmap == null) {
+                        speak("સ્ક્રીનશોટ વાંચી શકાયો નહીં");
+                        return;
+                    }
+
+                    if (unlabeledBounds.isEmpty()) {
+                        // જો કોઈ અનલેબલ્ડ બટન ન હોય, તો આખી સ્ક્રીન (કેપ્ચા કે ઇમેજ) વાંચો
+                        analyzeFullScreen(softBitmap);
+                    } else {
+                        // અનલેબલ્ડ બટનોને ક્રમવાર વાંચો
+                        analyzeUnlabeledButtons(softBitmap, unlabeledBounds);
+                    }
+                }
+
+                @Override
+                public void onFailure(int errorCode) {
+                    speak("સ્ક્રીન સ્કેન થઈ શકી નહીં");
+                }
+            });
+        } else {
+            speak("આ સુવિધા માટે Android 11 કે તેથી નવું વર્ઝન જરૂરી છે");
+        }
+    }
+
+    private void collectUnlabeledButtons(AccessibilityNodeInfo node, List<Rect> list) {
         if (node == null) return;
-
-        long now = System.currentTimeMillis();
-        if (now - lastSpokenTime < 800) {
-            node.recycle();
-            return;
-        }
 
         CharSequence text = node.getText();
         CharSequence contentDesc = node.getContentDescription();
@@ -74,193 +145,151 @@ public class VisionAccessibilityService extends AccessibilityService {
                            (contentDesc != null && contentDesc.length() > 0);
 
         String className = node.getClassName() != null ? node.getClassName().toString() : "";
-        boolean isImage = className.contains("ImageView") || className.contains("Image");
-        String idName = node.getViewIdResourceName() != null ? node.getViewIdResourceName().toLowerCase() : "";
-        boolean isCaptcha = idName.contains("captcha") || idName.contains("verify") || idName.contains("code");
+        boolean isButtonOrImage = node.isClickable() ||
+                                  className.contains("Button") ||
+                                  className.contains("ImageView") ||
+                                  className.contains("Image");
 
-        if ((isImage && !hasLabel) || isCaptcha) {
-            Rect bounds = new Rect();
-            node.getBoundsInScreen(bounds);
-            lastSpokenTime = now;
-            node.recycle();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && bounds.width() > 20 && bounds.height() > 20) {
-                analyzeScreenRegion(bounds, isCaptcha);
-            } else {
-                speak("અનલેબલ્ડ ઇમેજ");
-            }
-            return;
-        }
-
-        if (!node.isClickable() || hasLabel) {
-            node.recycle();
-            return;
-        }
-
-        lastSpokenTime = now;
-        String hint = buildSmartHint(node);
-        speak(hint);
-        node.recycle();
-    }
-
-    private void analyzeScreenRegion(Rect bounds, boolean isCaptcha) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
-
-        takeScreenshot(Display.DEFAULT_DISPLAY, executor, new TakeScreenshotCallback() {
-            @Override
-            public void onSuccess(@NonNull ScreenshotResult screenshotResult) {
-                Bitmap rawBitmap = Bitmap.wrapHardwareBuffer(
-                        screenshotResult.getHardwareBuffer(),
-                        screenshotResult.getColorSpace()
-                );
-                if (rawBitmap == null) {
-                    screenshotResult.getHardwareBuffer().close();
-                    return;
-                }
-
-                Bitmap softBitmap = rawBitmap.copy(Bitmap.Config.ARGB_8888, false);
-                rawBitmap.recycle();
-                screenshotResult.getHardwareBuffer().close();
-
-                if (softBitmap == null) return;
-
-                int left = Math.max(0, bounds.left);
-                int top = Math.max(0, bounds.top);
-                int width = Math.min(bounds.width(), softBitmap.getWidth() - left);
-                int height = Math.min(bounds.height(), softBitmap.getHeight() - top);
-
-                if (width <= 10 || height <= 10) {
-                    softBitmap.recycle();
-                    return;
-                }
-
-                Bitmap cropped = Bitmap.createBitmap(softBitmap, left, top, width, height);
-                softBitmap.recycle();
-
-                InputImage inputImage = InputImage.fromBitmap(cropped, 0);
-
-                textRecognizer.process(inputImage)
-                        .addOnSuccessListener(visionText -> {
-                            String recognized = visionText.getText() != null ? visionText.getText().trim() : "";
-                            if (!recognized.isEmpty()) {
-                                String prefix = isCaptcha ? "કેપ્ચા: " : "લખાણ: ";
-                                speak(prefix + recognized.replace("\n", " "));
-                                cropped.recycle();
-                            } else {
-                                labelImage(inputImage, cropped);
-                            }
-                        })
-                        .addOnFailureListener(e -> labelImage(inputImage, cropped));
-            }
-
-            @Override
-            public void onFailure(int errorCode) {
-                speak("ઇમેજ સ્કેન થઈ શકી નહીં");
-            }
-        });
-    }
-
-    private void labelImage(InputImage inputImage, Bitmap cropped) {
-        imageLabeler.process(inputImage)
-                .addOnSuccessListener(labels -> {
-                    if (labels != null && !labels.isEmpty()) {
-                        StringBuilder sb = new StringBuilder("ચિત્ર: ");
-                        int limit = Math.min(2, labels.size());
-                        for (int i = 0; i < limit; i++) {
-                            ImageLabel label = labels.get(i);
-                            if (i > 0) sb.append(", ");
-                            sb.append(label.getText());
-                        }
-                        speak(sb.toString());
-                    } else {
-                        speak("અનલેબલ્ડ ઇમેજ");
-                    }
-                    cropped.recycle();
-                })
-                .addOnFailureListener(e -> cropped.recycle());
-    }
-
-    private String buildSmartHint(AccessibilityNodeInfo node) {
-        String idName = node.getViewIdResourceName();
-        if (idName != null && idName.contains("/")) {
-            String shortId = idName.substring(idName.lastIndexOf("/") + 1);
-            shortId = shortId.replace("_", " ").replace("-", " ").trim();
-            if (!shortId.isEmpty() && !shortId.equalsIgnoreCase("icon") && !shortId.equalsIgnoreCase("btn")) {
-                return shortId;
+        if (isButtonOrImage && !hasLabel && node.isVisibleToUser()) {
+            Rect rect = new Rect();
+            node.getBoundsInScreen(rect);
+            if (rect.width() > 30 && rect.height() > 30 && rect.width() < 1000 && rect.height() < 600) {
+                list.add(rect);
             }
         }
 
-        String childText = findChildText(node);
-        if (childText != null && !childText.isEmpty()) {
-            return childText;
-        }
-
-        Rect rect = new Rect();
-        node.getBoundsInScreen(rect);
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        int screenW = dm.widthPixels;
-        int screenH = dm.heightPixels;
-
-        int cx = rect.centerX();
-        int cy = rect.centerY();
-
-        String vertical;
-        if (cy < screenH * 0.25) {
-            vertical = "ઉપર";
-        } else if (cy > screenH * 0.75) {
-            vertical = "નીચે";
-        } else {
-            vertical = "વચ્ચે";
-        }
-
-        String horizontal;
-        if (cx < screenW * 0.35) {
-            horizontal = "ડાબે";
-        } else if (cx > screenW * 0.65) {
-            horizontal = "જમણે";
-        } else {
-            horizontal = "મધ્યમાં";
-        }
-
-        return vertical + " " + horizontal + " બટન";
-    }
-
-    private String findChildText(AccessibilityNodeInfo node) {
         int count = node.getChildCount();
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child == null) continue;
-            CharSequence t = child.getText();
-            CharSequence d = child.getContentDescription();
-            if (t != null && t.length() > 0) {
-                String res = t.toString().trim();
+            if (child != null) {
+                collectUnlabeledButtons(child, list);
                 child.recycle();
-                return res;
-            }
-            if (d != null && d.length() > 0) {
-                String res = d.toString().trim();
-                child.recycle();
-                return res;
-            }
-            String nested = findChildText(child);
-            child.recycle();
-            if (nested != null && !nested.isEmpty()) {
-                return nested;
             }
         }
-        return null;
+    }
+
+    private void analyzeUnlabeledButtons(Bitmap fullBitmap, List<Rect> boundsList) {
+        int total = Math.min(boundsList.size(), 8); // વધુમાં વધુ ૮ બટનો એકસાથે વાંચશે જેથી લાંબું ન થાય
+        String[] results = new String[total];
+        AtomicInteger completed = new AtomicInteger(0);
+
+        for (int i = 0; i < total; i++) {
+            final int index = i;
+            Rect r = boundsList.get(i);
+
+            int left = Math.max(0, r.left);
+            int top = Math.max(0, r.top);
+            int width = Math.min(r.width(), fullBitmap.getWidth() - left);
+            int height = Math.min(r.height(), fullBitmap.getHeight() - top);
+
+            if (width <= 10 || height <= 10) {
+                results[index] = (index + 1) + " નંબર: ખાલી બટન";
+                if (completed.incrementAndGet() == total) {
+                    finishButtonReport(fullBitmap, results, boundsList.size());
+                }
+                continue;
+            }
+
+            Bitmap crop = Bitmap.createBitmap(fullBitmap, left, top, width, height);
+            InputImage image = InputImage.fromBitmap(crop, 0);
+
+            textRecognizer.process(image)
+                    .addOnSuccessListener(visionText -> {
+                        String recognized = visionText.getText() != null ? visionText.getText().replace("\n", " ").trim() : "";
+                        if (!recognized.isEmpty()) {
+                            results[index] = (index + 1) + " નંબર: " + recognized;
+                            crop.recycle();
+                            if (completed.incrementAndGet() == total) {
+                                finishButtonReport(fullBitmap, results, boundsList.size());
+                            }
+                        } else {
+                            // જો લખાણ ન હોય તો ML Kit થી ચિત્ર/આઇકન ઓળખો
+                            imageLabeler.process(image)
+                                    .addOnSuccessListener(labels -> {
+                                        if (labels != null && !labels.isEmpty()) {
+                                            results[index] = (index + 1) + " નંબર: ચિત્ર " + labels.get(0).getText();
+                                        } else {
+                                            results[index] = (index + 1) + " નંબર: અજ્ઞાત આઇકન";
+                                        }
+                                        crop.recycle();
+                                        if (completed.incrementAndGet() == total) {
+                                            finishButtonReport(fullBitmap, results, boundsList.size());
+                                        }
+                                    })
+                                    .addOnFailureListener(e -> {
+                                        results[index] = (index + 1) + " નંબર: અજ્ઞાત આઇકન";
+                                        crop.recycle();
+                                        if (completed.incrementAndGet() == total) {
+                                            finishButtonReport(fullBitmap, results, boundsList.size());
+                                        }
+                                    });
+                        }
+                    })
+                    .addOnFailureListener(e -> {
+                        results[index] = (index + 1) + " નંબર: વંચાયું નહીં";
+                        crop.recycle();
+                        if (completed.incrementAndGet() == total) {
+                            finishButtonReport(fullBitmap, results, boundsList.size());
+                        }
+                    });
+        }
+    }
+
+    private void finishButtonReport(Bitmap fullBitmap, String[] results, int originalCount) {
+        fullBitmap.recycle();
+        StringBuilder sb = new StringBuilder();
+        sb.append("કુલ ").append(originalCount).append(" અનલેબલ્ડ બટનો મળ્યા. ");
+        for (String res : results) {
+            if (res != null) {
+                sb.append(res).append(". ");
+            }
+        }
+        speak(sb.toString());
+    }
+
+    private void analyzeFullScreen(Bitmap fullBitmap) {
+        InputImage image = InputImage.fromBitmap(fullBitmap, 0);
+        textRecognizer.process(image)
+                .addOnSuccessListener(visionText -> {
+                    String recognized = visionText.getText() != null ? visionText.getText().replace("\n", " ").trim() : "";
+                    if (!recognized.isEmpty()) {
+                        if (recognized.length() > 250) {
+                            recognized = recognized.substring(0, 250);
+                        }
+                        speak("સ્ક્રીન પરનું લખાણ: " + recognized);
+                    } else {
+                        imageLabeler.process(image)
+                                .addOnSuccessListener(labels -> {
+                                    if (labels != null && !labels.isEmpty()) {
+                                        StringBuilder sb = new StringBuilder("આ ગ્રાફિકલ સ્ક્રીન છે. દેખાય છે: ");
+                                        int limit = Math.min(3, labels.size());
+                                        for (int i = 0; i < limit; i++) {
+                                            if (i > 0) sb.append(", ");
+                                            sb.append(labels.get(i).getText());
+                                        }
+                                        speak(sb.toString());
+                                    } else {
+                                        speak("સ્ક્રીન પર કોઈ લખાણ કે અનલેબલ્ડ બટન મળ્યું નથી");
+                                    }
+                                });
+                    }
+                    fullBitmap.recycle();
+                })
+                .addOnFailureListener(e -> {
+                    fullBitmap.recycle();
+                    speak("સ્ક્રીન વાંચી શકાઈ નહીં");
+                });
     }
 
     private void speak(String message) {
         if (tts != null && isTtsReady) {
-            tts.speak(message, TextToSpeech.QUEUE_FLUSH, null, "vision_hint");
+            tts.speak(message, TextToSpeech.QUEUE_FLUSH, null, "vision_helper_report");
         }
     }
 
     @Override
     public void onInterrupt() {
-        if (tts != null) {
-            tts.stop();
-        }
+        if (tts != null) tts.stop();
     }
 
     @Override
