@@ -62,7 +62,6 @@ public class VisionAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
 
-        // English TTS for clear, accurate pronunciation across apps
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
                 tts.setLanguage(Locale.US);
@@ -159,7 +158,6 @@ public class VisionAccessibilityService extends AccessibilityService {
             root.recycle();
         }
 
-        // Sort top-to-bottom, then left-to-right
         Collections.sort(unlabeledBounds, (a, b) -> {
             if (Math.abs(a.centerY() - b.centerY()) > 60) {
                 return Integer.compare(a.centerY(), b.centerY());
@@ -167,7 +165,6 @@ public class VisionAccessibilityService extends AccessibilityService {
             return Integer.compare(a.left, b.left);
         });
 
-        // Group into Rows (Line 1, Line 2, Line 3...)
         List<ButtonItem> items = new ArrayList<>();
         int currentRow = 0;
         int lastRowY = -1000;
@@ -186,6 +183,8 @@ public class VisionAccessibilityService extends AccessibilityService {
             item.colNumber = col;
             items.add(item);
         }
+
+        final int totalRows = currentRow;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             takeScreenshot(Display.DEFAULT_DISPLAY, executor, new TakeScreenshotCallback() {
@@ -213,7 +212,7 @@ public class VisionAccessibilityService extends AccessibilityService {
                     if (items.isEmpty()) {
                         analyzeFullScreen(softBitmap);
                     } else {
-                        analyzeAllButtonsByRow(softBitmap, items, currentRow);
+                        analyzeAllButtonsByRow(softBitmap, items, totalRows);
                     }
                 }
 
@@ -260,7 +259,7 @@ public class VisionAccessibilityService extends AccessibilityService {
     }
 
     private void analyzeAllButtonsByRow(Bitmap fullBitmap, List<ButtonItem> items, int totalRows) {
-        int total = items.size(); // NO 8-button limit: reads all unlabeled buttons
+        int total = items.size();
         AtomicInteger completed = new AtomicInteger(0);
 
         for (ButtonItem item : items) {
