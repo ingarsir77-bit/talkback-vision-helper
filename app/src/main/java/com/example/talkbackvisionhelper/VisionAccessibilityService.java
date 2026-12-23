@@ -48,7 +48,7 @@ public class VisionAccessibilityService extends AccessibilityService {
     private SpeechRecognizer speechRecognizer;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
-    private float speechRate = 0.85f; // ધીમી અને સ્પષ્ટ ડિફોલ્ટ સ્પીડ
+    private float speechRate = 0.85f;
 
     private static class ButtonItem {
         Rect rect;
@@ -70,7 +70,6 @@ public class VisionAccessibilityService extends AccessibilityService {
 
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
-                // સ્પષ્ટ અવાજ માટે ભારતીય અંગ્રેજી (en-IN), ન હોય તો US
                 int result = tts.setLanguage(new Locale("en", "IN"));
                 if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts.setLanguage(Locale.US);
@@ -83,13 +82,14 @@ public class VisionAccessibilityService extends AccessibilityService {
         textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
         imageLabeler = ImageLabeling.getClient(ImageLabelerOptions.DEFAULT_OPTIONS);
 
+        // શોર્ટકટ બટન દબાવતા જ સીધું માઈક ઓન થશે (TalkBack ચાલુ હોય કે બંધ)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             accessibilityButtonController = getAccessibilityButtonController();
             accessibilityButtonController.registerAccessibilityButtonCallback(
                     new AccessibilityButtonController.AccessibilityButtonCallback() {
                         @Override
                         public void onClicked(AccessibilityButtonController controller) {
-                            scanCurrentScreen();
+                            startVoiceCommand();
                         }
                     }
             );
@@ -103,13 +103,21 @@ public class VisionAccessibilityService extends AccessibilityService {
 
     public void startVoiceCommand() {
         mainHandler.post(() -> {
+            // જો TTS બોલી રહ્યું હોય તો તેને શાંત કરો જેથી માઈક સ્પષ્ટ સાંભળી શકે
+            if (tts != null) {
+                tts.stop();
+            }
+
             if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                speak("Voice recognition is not available on this device.");
+                speak("Voice recognition not available. Scanning screen instead.");
+                scanCurrentScreen();
                 return;
             }
+
             if (speechRecognizer != null) {
                 speechRecognizer.destroy();
             }
+
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
             speechRecognizer.setRecognitionListener(new RecognitionListener() {
                 @Override public void onReadyForSpeech(Bundle params) {}
@@ -117,8 +125,10 @@ public class VisionAccessibilityService extends AccessibilityService {
                 @Override public void onRmsChanged(float rmsdB) {}
                 @Override public void onBufferReceived(byte[] buffer) {}
                 @Override public void onEndOfSpeech() {}
-                @Override public void onError(int error) {
-                    speak("Could not hear command. Please try again.");
+                @Override
+                public void onError(int error) {
+                    // જો કોઈ અવાજ ન સંભળાય તો સ્ક્રીન સ્કેન કરવી કે ફરી પ્રયાસ કરવો તે જણાવે
+                    speak("Did not hear command. Say scan, open talkback, or slower.");
                 }
                 @Override
                 public void onResults(Bundle results) {
@@ -134,13 +144,26 @@ public class VisionAccessibilityService extends AccessibilityService {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
-            speak("Listening...");
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+
             speechRecognizer.startListening(intent);
         });
     }
 
     private void handleVoiceCommand(String cmd) {
-        if (cmd.contains("slower") || cmd.contains("slow")) {
+        if (cmd.contains("scan") || cmd.contains("read") || cmd.contains("button") || cmd.contains("screen")) {
+            scanCurrentScreen();
+        } else if (cmd.contains("talkback") || cmd.contains("close talkback") || cmd.contains("open talkback") || cmd.contains("accessibility")) {
+            speak("Opening Accessibility settings. Select TalkBack to turn it on or off.");
+            Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } else if (cmd.contains("setting")) {
+            speak("Opening Settings.");
+            Intent i = new Intent(Settings.ACTION_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } else if (cmd.contains("slower") || cmd.contains("slow")) {
             speechRate = Math.max(0.5f, speechRate - 0.15f);
             saveAndApplySpeechRate();
             speak("Speed decreased.");
@@ -152,20 +175,8 @@ public class VisionAccessibilityService extends AccessibilityService {
             speechRate = 0.85f;
             saveAndApplySpeechRate();
             speak("Speed set to normal.");
-        } else if (cmd.contains("talkback") || cmd.contains("accessibility")) {
-            speak("Opening Accessibility settings.");
-            Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } else if (cmd.contains("setting")) {
-            speak("Opening Settings.");
-            Intent i = new Intent(Settings.ACTION_SETTINGS);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } else if (cmd.contains("scan") || cmd.contains("read") || cmd.contains("button")) {
-            scanCurrentScreen();
         } else {
-            speak("Say scan screen, slower, faster, open settings, or open accessibility settings.");
+            speak("Heard " + cmd + ". Say scan, open talkback, slower, or faster.");
         }
     }
 
