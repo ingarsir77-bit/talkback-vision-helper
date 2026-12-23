@@ -2,9 +2,17 @@ package com.example.talkbackvisionhelper;
 
 import android.accessibilityservice.AccessibilityButtonController;
 import android.accessibilityservice.AccessibilityService;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
@@ -13,7 +21,6 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import androidx.annotation.NonNull;
 
 import com.google.mlkit.vision.common.InputImage;
-import com.google.mlkit.vision.label.ImageLabel;
 import com.google.mlkit.vision.label.ImageLabeler;
 import com.google.mlkit.vision.label.ImageLabeling;
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions;
@@ -37,17 +44,28 @@ public class VisionAccessibilityService extends AccessibilityService {
     private ImageLabeler imageLabeler;
     private final Executor executor = Executors.newSingleThreadExecutor();
     private AccessibilityButtonController accessibilityButtonController;
+    private SpeechRecognizer speechRecognizer;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private static class ButtonItem {
+        Rect rect;
+        int rowNumber;
+        int colNumber;
+        String label = "Unknown";
+
+        ButtonItem(Rect rect) {
+            this.rect = rect;
+        }
+    }
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
 
+        // English TTS for clear, accurate pronunciation across apps
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
-                int result = tts.setLanguage(new Locale("gu", "IN"));
-                if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts.setLanguage(new Locale("hi", "IN"));
-                }
+                tts.setLanguage(Locale.US);
                 isTtsReady = true;
             }
         });
@@ -55,7 +73,6 @@ public class VisionAccessibilityService extends AccessibilityService {
         textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
         imageLabeler = ImageLabeling.getClient(ImageLabelerOptions.DEFAULT_OPTIONS);
 
-        // શોર્ટકટ બટન દબાવવા પર જ સ્કેન થાય તેવી વ્યવસ્થા
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             accessibilityButtonController = getAccessibilityButtonController();
             accessibilityButtonController.registerAccessibilityButtonCallback(
@@ -71,12 +88,68 @@ public class VisionAccessibilityService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // ઓટોમેટિક બોલવાનું સંપૂર્ણ બંધ - TalkBack સાથે કોઈ ખલેલ નહીં પડે
+        // Stay completely silent during normal navigation so TalkBack is never disturbed
+    }
+
+    public void startVoiceCommand() {
+        mainHandler.post(() -> {
+            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                speak("Voice recognition is not available on this device.");
+                return;
+            }
+            if (speechRecognizer != null) {
+                speechRecognizer.destroy();
+            }
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                @Override public void onReadyForSpeech(Bundle params) {}
+                @Override public void onBeginningOfSpeech() {}
+                @Override public void onRmsChanged(float rmsdB) {}
+                @Override public void onBufferReceived(byte[] buffer) {}
+                @Override public void onEndOfSpeech() {}
+                @Override public void onError(int error) {
+                    speak("Could not hear command. Try again.");
+                }
+                @Override
+                public void onResults(Bundle results) {
+                    ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (matches != null && !matches.isEmpty()) {
+                        handleVoiceCommand(matches.get(0).toLowerCase(Locale.US));
+                    }
+                }
+                @Override public void onPartialResults(Bundle partialResults) {}
+                @Override public void onEvent(int eventType, Bundle params) {}
+            });
+
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
+            speak("Listening...");
+            speechRecognizer.startListening(intent);
+        });
+    }
+
+    private void handleVoiceCommand(String cmd) {
+        if (cmd.contains("talkback") || cmd.contains("accessibility")) {
+            speak("Opening Accessibility settings.");
+            Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } else if (cmd.contains("setting")) {
+            speak("Opening Settings.");
+            Intent i = new Intent(Settings.ACTION_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } else if (cmd.contains("scan") || cmd.contains("read") || cmd.contains("button")) {
+            scanCurrentScreen();
+        } else {
+            speak("Command not recognized. Say scan screen, open settings, or open accessibility settings.");
+        }
     }
 
     private void scanCurrentScreen() {
         if (!isTtsReady) return;
-        speak("સ્ક્રીન સ્કેન થઈ રહી છે...");
+        speak("Scanning screen.");
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
         List<Rect> unlabeledBounds = new ArrayList<>();
@@ -86,13 +159,33 @@ public class VisionAccessibilityService extends AccessibilityService {
             root.recycle();
         }
 
-        // ઉપરથી નીચે અને ડાબેથી જમણે ક્રમમાં ગોઠવો
+        // Sort top-to-bottom, then left-to-right
         Collections.sort(unlabeledBounds, (a, b) -> {
-            if (Math.abs(a.top - b.top) > 60) {
-                return Integer.compare(a.top, b.top);
+            if (Math.abs(a.centerY() - b.centerY()) > 60) {
+                return Integer.compare(a.centerY(), b.centerY());
             }
             return Integer.compare(a.left, b.left);
         });
+
+        // Group into Rows (Line 1, Line 2, Line 3...)
+        List<ButtonItem> items = new ArrayList<>();
+        int currentRow = 0;
+        int lastRowY = -1000;
+        int col = 0;
+
+        for (Rect r : unlabeledBounds) {
+            if (Math.abs(r.centerY() - lastRowY) > 60) {
+                currentRow++;
+                col = 1;
+                lastRowY = r.centerY();
+            } else {
+                col++;
+            }
+            ButtonItem item = new ButtonItem(r);
+            item.rowNumber = currentRow;
+            item.colNumber = col;
+            items.add(item);
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             takeScreenshot(Display.DEFAULT_DISPLAY, executor, new TakeScreenshotCallback() {
@@ -104,7 +197,7 @@ public class VisionAccessibilityService extends AccessibilityService {
                     );
                     if (rawBitmap == null) {
                         screenshotResult.getHardwareBuffer().close();
-                        speak("સ્ક્રીનશોટ લઈ શકાયો નહીં");
+                        speak("Failed to capture screen.");
                         return;
                     }
 
@@ -113,26 +206,24 @@ public class VisionAccessibilityService extends AccessibilityService {
                     screenshotResult.getHardwareBuffer().close();
 
                     if (softBitmap == null) {
-                        speak("સ્ક્રીનશોટ વાંચી શકાયો નહીં");
+                        speak("Failed to process screenshot.");
                         return;
                     }
 
-                    if (unlabeledBounds.isEmpty()) {
-                        // જો કોઈ અનલેબલ્ડ બટન ન હોય, તો આખી સ્ક્રીન (કેપ્ચા કે ઇમેજ) વાંચો
+                    if (items.isEmpty()) {
                         analyzeFullScreen(softBitmap);
                     } else {
-                        // અનલેબલ્ડ બટનોને ક્રમવાર વાંચો
-                        analyzeUnlabeledButtons(softBitmap, unlabeledBounds);
+                        analyzeAllButtonsByRow(softBitmap, items, currentRow);
                     }
                 }
 
                 @Override
                 public void onFailure(int errorCode) {
-                    speak("સ્ક્રીન સ્કેન થઈ શકી નહીં");
+                    speak("Screen scan failed.");
                 }
             });
         } else {
-            speak("આ સુવિધા માટે Android 11 કે તેથી નવું વર્ઝન જરૂરી છે");
+            speak("Android 11 or higher is required for screen scanning.");
         }
     }
 
@@ -168,24 +259,21 @@ public class VisionAccessibilityService extends AccessibilityService {
         }
     }
 
-    private void analyzeUnlabeledButtons(Bitmap fullBitmap, List<Rect> boundsList) {
-        int total = Math.min(boundsList.size(), 8); // વધુમાં વધુ ૮ બટનો એકસાથે વાંચશે જેથી લાંબું ન થાય
-        String[] results = new String[total];
+    private void analyzeAllButtonsByRow(Bitmap fullBitmap, List<ButtonItem> items, int totalRows) {
+        int total = items.size(); // NO 8-button limit: reads all unlabeled buttons
         AtomicInteger completed = new AtomicInteger(0);
 
-        for (int i = 0; i < total; i++) {
-            final int index = i;
-            Rect r = boundsList.get(i);
-
+        for (ButtonItem item : items) {
+            Rect r = item.rect;
             int left = Math.max(0, r.left);
             int top = Math.max(0, r.top);
             int width = Math.min(r.width(), fullBitmap.getWidth() - left);
             int height = Math.min(r.height(), fullBitmap.getHeight() - top);
 
             if (width <= 10 || height <= 10) {
-                results[index] = (index + 1) + " નંબર: ખાલી બટન";
+                item.label = "Empty";
                 if (completed.incrementAndGet() == total) {
-                    finishButtonReport(fullBitmap, results, boundsList.size());
+                    finishRowReport(fullBitmap, items, totalRows);
                 }
                 continue;
             }
@@ -197,51 +285,60 @@ public class VisionAccessibilityService extends AccessibilityService {
                     .addOnSuccessListener(visionText -> {
                         String recognized = visionText.getText() != null ? visionText.getText().replace("\n", " ").trim() : "";
                         if (!recognized.isEmpty()) {
-                            results[index] = (index + 1) + " નંબર: " + recognized;
+                            item.label = recognized;
                             crop.recycle();
                             if (completed.incrementAndGet() == total) {
-                                finishButtonReport(fullBitmap, results, boundsList.size());
+                                finishRowReport(fullBitmap, items, totalRows);
                             }
                         } else {
-                            // જો લખાણ ન હોય તો ML Kit થી ચિત્ર/આઇકન ઓળખો
                             imageLabeler.process(image)
                                     .addOnSuccessListener(labels -> {
                                         if (labels != null && !labels.isEmpty()) {
-                                            results[index] = (index + 1) + " નંબર: ચિત્ર " + labels.get(0).getText();
+                                            item.label = "Icon " + labels.get(0).getText();
                                         } else {
-                                            results[index] = (index + 1) + " નંબર: અજ્ઞાત આઇકન";
+                                            item.label = "Unlabeled icon";
                                         }
                                         crop.recycle();
                                         if (completed.incrementAndGet() == total) {
-                                            finishButtonReport(fullBitmap, results, boundsList.size());
+                                            finishRowReport(fullBitmap, items, totalRows);
                                         }
                                     })
                                     .addOnFailureListener(e -> {
-                                        results[index] = (index + 1) + " નંબર: અજ્ઞાત આઇકન";
+                                        item.label = "Unlabeled icon";
                                         crop.recycle();
                                         if (completed.incrementAndGet() == total) {
-                                            finishButtonReport(fullBitmap, results, boundsList.size());
+                                            finishRowReport(fullBitmap, items, totalRows);
                                         }
                                     });
                         }
                     })
                     .addOnFailureListener(e -> {
-                        results[index] = (index + 1) + " નંબર: વંચાયું નહીં";
+                        item.label = "Unreadable";
                         crop.recycle();
                         if (completed.incrementAndGet() == total) {
-                            finishButtonReport(fullBitmap, results, boundsList.size());
+                            finishRowReport(fullBitmap, items, totalRows);
                         }
                     });
         }
     }
 
-    private void finishButtonReport(Bitmap fullBitmap, String[] results, int originalCount) {
+    private void finishRowReport(Bitmap fullBitmap, List<ButtonItem> items, int totalRows) {
         fullBitmap.recycle();
         StringBuilder sb = new StringBuilder();
-        sb.append("કુલ ").append(originalCount).append(" અનલેબલ્ડ બટનો મળ્યા. ");
-        for (String res : results) {
-            if (res != null) {
-                sb.append(res).append(". ");
+        sb.append("Found ").append(items.size()).append(" unlabeled buttons in ").append(totalRows).append(" rows. ");
+
+        for (int row = 1; row <= totalRows; row++) {
+            List<ButtonItem> rowItems = new ArrayList<>();
+            for (ButtonItem item : items) {
+                if (item.rowNumber == row) {
+                    rowItems.add(item);
+                }
+            }
+            if (!rowItems.isEmpty()) {
+                sb.append("Row ").append(row).append(" has ").append(rowItems.size()).append(" buttons: ");
+                for (ButtonItem ri : rowItems) {
+                    sb.append(ri.colNumber).append(", ").append(ri.label).append(". ");
+                }
             }
         }
         speak(sb.toString());
@@ -253,23 +350,23 @@ public class VisionAccessibilityService extends AccessibilityService {
                 .addOnSuccessListener(visionText -> {
                     String recognized = visionText.getText() != null ? visionText.getText().replace("\n", " ").trim() : "";
                     if (!recognized.isEmpty()) {
-                        if (recognized.length() > 250) {
-                            recognized = recognized.substring(0, 250);
+                        if (recognized.length() > 350) {
+                            recognized = recognized.substring(0, 350);
                         }
-                        speak("સ્ક્રીન પરનું લખાણ: " + recognized);
+                        speak("Screen text: " + recognized);
                     } else {
                         imageLabeler.process(image)
                                 .addOnSuccessListener(labels -> {
                                     if (labels != null && !labels.isEmpty()) {
-                                        StringBuilder sb = new StringBuilder("આ ગ્રાફિકલ સ્ક્રીન છે. દેખાય છે: ");
-                                        int limit = Math.min(3, labels.size());
+                                        StringBuilder sb = new StringBuilder("Graphical screen showing: ");
+                                        int limit = Math.min(4, labels.size());
                                         for (int i = 0; i < limit; i++) {
                                             if (i > 0) sb.append(", ");
                                             sb.append(labels.get(i).getText());
                                         }
                                         speak(sb.toString());
                                     } else {
-                                        speak("સ્ક્રીન પર કોઈ લખાણ કે અનલેબલ્ડ બટન મળ્યું નથી");
+                                        speak("No text or unlabeled buttons found on screen.");
                                     }
                                 });
                     }
@@ -277,7 +374,7 @@ public class VisionAccessibilityService extends AccessibilityService {
                 })
                 .addOnFailureListener(e -> {
                     fullBitmap.recycle();
-                    speak("સ્ક્રીન વાંચી શકાઈ નહીં");
+                    speak("Could not read screen.");
                 });
     }
 
@@ -294,6 +391,9 @@ public class VisionAccessibilityService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        if (speechRecognizer != null) {
+            speechRecognizer.destroy();
+        }
         if (tts != null) {
             tts.stop();
             tts.shutdown();
