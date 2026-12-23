@@ -5,6 +5,8 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.os.Build;
@@ -125,13 +127,13 @@ public class VisionAccessibilityService extends AccessibilityService {
                 @Override public void onEndOfSpeech() {}
                 @Override
                 public void onError(int error) {
-                    speak("Try again.");
+                    speak("Could not hear clearly.");
                 }
                 @Override
                 public void onResults(Bundle results) {
                     ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (matches != null && !matches.isEmpty()) {
-                        handleVoiceCommand(matches.get(0).toLowerCase(Locale.US));
+                        handleVoiceCommand(matches.get(0).toLowerCase(Locale.US).trim());
                     }
                 }
                 @Override public void onPartialResults(Bundle partialResults) {}
@@ -148,9 +150,16 @@ public class VisionAccessibilityService extends AccessibilityService {
     }
 
     private void handleVoiceCommand(String cmd) {
+        String cleanCmd = cmd.replace("open ", "")
+                             .replace("start ", "")
+                             .replace("launch ", "")
+                             .replace("close ", "")
+                             .replace("go to ", "")
+                             .trim();
+
         if (cmd.contains("scan") || cmd.contains("read") || cmd.contains("button") || cmd.contains("screen")) {
             scanCurrentScreen();
-        } else if (cmd.contains("talkback") || cmd.contains("accessibility")) {
+        } else if (cmd.contains("talkback") || cmd.contains("talk back") || cmd.contains("accessibility")) {
             openTalkBackOrAccessibility();
         } else if (cmd.contains("setting")) {
             Intent i = new Intent(Settings.ACTION_SETTINGS);
@@ -169,12 +178,14 @@ public class VisionAccessibilityService extends AccessibilityService {
             saveAndApplySpeechRate();
             speak("Normal.");
         } else {
-            speak(cmd);
+            // બીજી કોઈ પણ એપ્લિકેશનનું નામ બોલ્યું હોય તો તેને શોધીને ખોલો
+            if (!openAppByName(cleanCmd)) {
+                speak("App not found: " + cleanCmd);
+            }
         }
     }
 
     private void openTalkBackOrAccessibility() {
-        // પહેલા સીધું TalkBack Settings ખોલવાનો પ્રયાસ
         try {
             Intent talkBackIntent = new Intent();
             talkBackIntent.setComponent(new ComponentName(
@@ -184,11 +195,32 @@ public class VisionAccessibilityService extends AccessibilityService {
             talkBackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             startActivity(talkBackIntent);
         } catch (Exception e) {
-            // જો સીધું TalkBack Settings ન ખુલે તો સીધું Accessibility Settings ખોલો (કોઈ સલાહ વગર)
             Intent accIntent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
             accIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             startActivity(accIntent);
         }
+    }
+
+    private boolean openAppByName(String appName) {
+        if (appName.isEmpty()) return false;
+        PackageManager pm = getPackageManager();
+        List<ApplicationInfo> apps = pm.getInstalledApplications(PackageManager.GET_META_DATA);
+
+        for (ApplicationInfo app : apps) {
+            Intent launchIntent = pm.getLaunchIntentForPackage(app.packageName);
+            if (launchIntent == null) continue;
+
+            CharSequence labelSeq = pm.getApplicationLabel(app);
+            if (labelSeq != null) {
+                String label = labelSeq.toString().toLowerCase(Locale.US);
+                if (label.contains(appName) || appName.contains(label)) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                    startActivity(launchIntent);
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void saveAndApplySpeechRate() {
