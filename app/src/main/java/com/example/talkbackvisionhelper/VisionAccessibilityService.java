@@ -2,6 +2,7 @@ package com.example.talkbackvisionhelper;
 
 import android.accessibilityservice.AccessibilityButtonController;
 import android.accessibilityservice.AccessibilityService;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -82,7 +83,6 @@ public class VisionAccessibilityService extends AccessibilityService {
         textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
         imageLabeler = ImageLabeling.getClient(ImageLabelerOptions.DEFAULT_OPTIONS);
 
-        // શોર્ટકટ બટન દબાવતા જ સીધું માઈક ઓન થશે (TalkBack ચાલુ હોય કે બંધ)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             accessibilityButtonController = getAccessibilityButtonController();
             accessibilityButtonController.registerAccessibilityButtonCallback(
@@ -103,13 +103,11 @@ public class VisionAccessibilityService extends AccessibilityService {
 
     public void startVoiceCommand() {
         mainHandler.post(() -> {
-            // જો TTS બોલી રહ્યું હોય તો તેને શાંત કરો જેથી માઈક સ્પષ્ટ સાંભળી શકે
             if (tts != null) {
                 tts.stop();
             }
 
             if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                speak("Voice recognition not available. Scanning screen instead.");
                 scanCurrentScreen();
                 return;
             }
@@ -127,8 +125,7 @@ public class VisionAccessibilityService extends AccessibilityService {
                 @Override public void onEndOfSpeech() {}
                 @Override
                 public void onError(int error) {
-                    // જો કોઈ અવાજ ન સંભળાય તો સ્ક્રીન સ્કેન કરવી કે ફરી પ્રયાસ કરવો તે જણાવે
-                    speak("Did not hear command. Say scan, open talkback, or slower.");
+                    speak("Try again.");
                 }
                 @Override
                 public void onResults(Bundle results) {
@@ -153,30 +150,44 @@ public class VisionAccessibilityService extends AccessibilityService {
     private void handleVoiceCommand(String cmd) {
         if (cmd.contains("scan") || cmd.contains("read") || cmd.contains("button") || cmd.contains("screen")) {
             scanCurrentScreen();
-        } else if (cmd.contains("talkback") || cmd.contains("close talkback") || cmd.contains("open talkback") || cmd.contains("accessibility")) {
-            speak("Opening Accessibility settings. Select TalkBack to turn it on or off.");
-            Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
+        } else if (cmd.contains("talkback") || cmd.contains("accessibility")) {
+            openTalkBackOrAccessibility();
         } else if (cmd.contains("setting")) {
-            speak("Opening Settings.");
             Intent i = new Intent(Settings.ACTION_SETTINGS);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             startActivity(i);
         } else if (cmd.contains("slower") || cmd.contains("slow")) {
             speechRate = Math.max(0.5f, speechRate - 0.15f);
             saveAndApplySpeechRate();
-            speak("Speed decreased.");
+            speak("Slower.");
         } else if (cmd.contains("faster") || cmd.contains("fast")) {
             speechRate = Math.min(2.0f, speechRate + 0.15f);
             saveAndApplySpeechRate();
-            speak("Speed increased.");
+            speak("Faster.");
         } else if (cmd.contains("normal")) {
             speechRate = 0.85f;
             saveAndApplySpeechRate();
-            speak("Speed set to normal.");
+            speak("Normal.");
         } else {
-            speak("Heard " + cmd + ". Say scan, open talkback, slower, or faster.");
+            speak(cmd);
+        }
+    }
+
+    private void openTalkBackOrAccessibility() {
+        // પહેલા સીધું TalkBack Settings ખોલવાનો પ્રયાસ
+        try {
+            Intent talkBackIntent = new Intent();
+            talkBackIntent.setComponent(new ComponentName(
+                    "com.google.android.marvin.talkback",
+                    "com.android.talkback.TalkBackPreferencesActivity"
+            ));
+            talkBackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            startActivity(talkBackIntent);
+        } catch (Exception e) {
+            // જો સીધું TalkBack Settings ન ખુલે તો સીધું Accessibility Settings ખોલો (કોઈ સલાહ વગર)
+            Intent accIntent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            accIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            startActivity(accIntent);
         }
     }
 
