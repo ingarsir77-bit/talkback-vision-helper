@@ -3,6 +3,7 @@ package com.example.talkbackvisionhelper;
 import android.accessibilityservice.AccessibilityButtonController;
 import android.accessibilityservice.AccessibilityService;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.os.Build;
@@ -46,6 +47,8 @@ public class VisionAccessibilityService extends AccessibilityService {
     private AccessibilityButtonController accessibilityButtonController;
     private SpeechRecognizer speechRecognizer;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private SharedPreferences prefs;
+    private float speechRate = 0.85f; // ધીમી અને સ્પષ્ટ ડિફોલ્ટ સ્પીડ
 
     private static class ButtonItem {
         Rect rect;
@@ -62,9 +65,17 @@ public class VisionAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
 
+        prefs = getSharedPreferences("vision_helper_prefs", MODE_PRIVATE);
+        speechRate = prefs.getFloat("speech_rate", 0.85f);
+
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
-                tts.setLanguage(Locale.US);
+                // સ્પષ્ટ અવાજ માટે ભારતીય અંગ્રેજી (en-IN), ન હોય તો US
+                int result = tts.setLanguage(new Locale("en", "IN"));
+                if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts.setLanguage(Locale.US);
+                }
+                tts.setSpeechRate(speechRate);
                 isTtsReady = true;
             }
         });
@@ -87,7 +98,7 @@ public class VisionAccessibilityService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // Stay completely silent during normal navigation so TalkBack is never disturbed
+        // સામાન્ય વપરાશ દરમિયાન બિલકુલ મૌન રહેશે
     }
 
     public void startVoiceCommand() {
@@ -107,7 +118,7 @@ public class VisionAccessibilityService extends AccessibilityService {
                 @Override public void onBufferReceived(byte[] buffer) {}
                 @Override public void onEndOfSpeech() {}
                 @Override public void onError(int error) {
-                    speak("Could not hear command. Try again.");
+                    speak("Could not hear command. Please try again.");
                 }
                 @Override
                 public void onResults(Bundle results) {
@@ -122,14 +133,26 @@ public class VisionAccessibilityService extends AccessibilityService {
 
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US");
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
             speak("Listening...");
             speechRecognizer.startListening(intent);
         });
     }
 
     private void handleVoiceCommand(String cmd) {
-        if (cmd.contains("talkback") || cmd.contains("accessibility")) {
+        if (cmd.contains("slower") || cmd.contains("slow")) {
+            speechRate = Math.max(0.5f, speechRate - 0.15f);
+            saveAndApplySpeechRate();
+            speak("Speed decreased.");
+        } else if (cmd.contains("faster") || cmd.contains("fast")) {
+            speechRate = Math.min(2.0f, speechRate + 0.15f);
+            saveAndApplySpeechRate();
+            speak("Speed increased.");
+        } else if (cmd.contains("normal")) {
+            speechRate = 0.85f;
+            saveAndApplySpeechRate();
+            speak("Speed set to normal.");
+        } else if (cmd.contains("talkback") || cmd.contains("accessibility")) {
             speak("Opening Accessibility settings.");
             Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -142,7 +165,16 @@ public class VisionAccessibilityService extends AccessibilityService {
         } else if (cmd.contains("scan") || cmd.contains("read") || cmd.contains("button")) {
             scanCurrentScreen();
         } else {
-            speak("Command not recognized. Say scan screen, open settings, or open accessibility settings.");
+            speak("Say scan screen, slower, faster, open settings, or open accessibility settings.");
+        }
+    }
+
+    private void saveAndApplySpeechRate() {
+        if (prefs != null) {
+            prefs.edit().putFloat("speech_rate", speechRate).apply();
+        }
+        if (tts != null) {
+            tts.setSpeechRate(speechRate);
         }
     }
 
@@ -379,6 +411,7 @@ public class VisionAccessibilityService extends AccessibilityService {
 
     private void speak(String message) {
         if (tts != null && isTtsReady) {
+            tts.setSpeechRate(speechRate);
             tts.speak(message, TextToSpeech.QUEUE_FLUSH, null, "vision_helper_report");
         }
     }
